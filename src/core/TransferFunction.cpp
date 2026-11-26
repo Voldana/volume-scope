@@ -1,6 +1,7 @@
 #include "core/TransferFunction.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace vs {
@@ -39,6 +40,20 @@ Rgba TransferFunction::sample(float density) const noexcept {
     const float span = upper->position - lower->position;
     const float t = span > 0.0f ? (density - lower->position) / span : 0.0f;
     return lerp(lower->color, upper->color, t);
+}
+
+float TransferFunction::maxOpacity(float lo, float hi) const noexcept {
+    // The GPU maps density d to table position d * (kTableSize - 1) and filters between the two
+    // neighbouring entries, so every entry from floor(lo) to ceil(hi) can contribute.
+    constexpr float kLast = static_cast<float>(kTableSize - 1);
+    constexpr float kSlack = 1.0f / 1024.0f; // Covers 16-bit quantization and filtering rounding.
+    const int first = static_cast<int>(std::floor(std::clamp(lo - kSlack, 0.0f, 1.0f) * kLast));
+    const int last = static_cast<int>(std::ceil(std::clamp(hi + kSlack, 0.0f, 1.0f) * kLast));
+    float result = 0.0f;
+    for (int i = first; i <= last; ++i) {
+        result = std::max(result, table_[static_cast<std::size_t>(i)].a);
+    }
+    return result;
 }
 
 std::span<const char* const> TransferFunction::presetNames() noexcept {

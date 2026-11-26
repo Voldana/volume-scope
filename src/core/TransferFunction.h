@@ -29,6 +29,10 @@ public:
     [[nodiscard]] Rgba sample(float density) const noexcept;
     [[nodiscard]] const std::array<Rgba, kTableSize>& table() const noexcept { return table_; }
 
+    /// Largest opacity the GPU can see for any density in [lo, hi], including linear filtering
+    /// between table entries. Zero means a region with that value range is invisible and can be skipped.
+    [[nodiscard]] float maxOpacity(float lo, float hi) const noexcept;
+
     [[nodiscard]] static std::span<const char* const> presetNames() noexcept;
     [[nodiscard]] static TransferFunction preset(int index);
 

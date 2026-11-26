@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Math.h"
+#include "core/Volume.h"
 #include "gpu/DeviceBuffer.h"
 
 #include <cuda_runtime.h>
@@ -27,6 +28,10 @@ struct RenderParams {
     int maxSteps = 4096;
     Vec3 background{0.06f, 0.06f, 0.08f};
 };
+
+/// Fits the volume's physical extent into a box centred on the origin whose longest side is 1,
+/// and sets the step size to `samplesPerVoxel` samples per voxel along the longest axis.
+void fitVolume(RenderParams& params, Dims dims, Spacing spacing, float samplesPerVoxel = 1.0f);
 
 /// Front-to-back emission/absorption ray marcher. Renders into a device image and
 /// copies RGBA8 pixels (row 0 = top) back to the host.
