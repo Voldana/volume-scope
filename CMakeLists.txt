@@ -46,7 +46,8 @@ add_library(volumescope_core STATIC
     src/core/MappedFile.cpp
     src/core/VolumeSource.cpp
     src/core/Bricking.cpp
-    src/core/BrickCache.cpp)
+    src/core/BrickCache.cpp
+    src/core/Slice.cpp)
 target_include_directories(volumescope_core PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(volumescope_core PUBLIC Threads::Threads PRIVATE volumescope_warnings)
@@ -76,6 +77,20 @@ set_target_properties(volumescope_bench PROPERTIES
 add_executable(volumescope_gen src/tools/generate.cpp)
 target_link_libraries(volumescope_gen PRIVATE volumescope_core volumescope_warnings)
 
+# stb_image_write (header-only): PNG output for the CLI and viewer screenshots.
+FetchContent_Declare(stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799)
+FetchContent_MakeAvailable(stb)
+add_library(stb INTERFACE)
+target_include_directories(stb SYSTEM INTERFACE ${stb_SOURCE_DIR})
+
+# Headless processing tool: info, slice, filter and render without a window (servers, Docker).
+add_executable(volumescope_cli src/cli/main.cpp)
+target_link_libraries(volumescope_cli PRIVATE volumescope_gpu stb volumescope_warnings)
+
+install(TARGETS volumescope_cli volumescope_gen volumescope_bench RUNTIME DESTINATION bin)
+
 # ---------------------------------------------------------------------------
 # Desktop viewer: GLFW + Dear ImGui (OpenGL 3.3).
 # ---------------------------------------------------------------------------
@@ -93,13 +108,7 @@ if(VOLUMESCOPE_BUILD_APP)
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
         GIT_TAG v1.91.8
         GIT_SHALLOW TRUE)
-    FetchContent_Declare(stb
-        GIT_REPOSITORY https://github.com/nothings/stb.git
-        GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799)
-    FetchContent_MakeAvailable(glfw imgui stb)
-
-    add_library(stb INTERFACE)
-    target_include_directories(stb SYSTEM INTERFACE ${stb_SOURCE_DIR})
+    FetchContent_MakeAvailable(glfw imgui)
 
     find_package(OpenGL REQUIRED)
 
@@ -139,11 +148,35 @@ if(VOLUMESCOPE_BUILD_TESTS)
         tests/test_raw_loader.cpp
         tests/test_cpu_filters.cpp
         tests/test_transfer_function.cpp
-        tests/test_bricking.cpp)
+        tests/test_bricking.cpp
+        tests/test_slice.cpp)
     target_link_libraries(volumescope_tests PRIVATE volumescope_core GTest::gtest_main volumescope_warnings)
     gtest_discover_tests(volumescope_tests DISCOVERY_MODE PRE_TEST)
 
     add_executable(volumescope_gpu_tests tests/test_gpu.cpp tests/test_streaming.cpp)
     target_link_libraries(volumescope_gpu_tests PRIVATE volumescope_gpu GTest::gtest_main volumescope_warnings)
     gtest_discover_tests(volumescope_gpu_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS gpu)
+
+    # End-to-end tests of the command-line tools on a small generated volume.
+    set(cli_dir ${CMAKE_CURRENT_BINARY_DIR}/cli_test)
+    set(cli_volume ${cli_dir}/procedural_48x48x48_uint8.raw)
+    add_test(NAME cli.generate COMMAND volumescope_gen --size 48 --out ${cli_dir})
+    set_tests_properties(cli.generate PROPERTIES FIXTURES_SETUP cli_volume)
+    add_test(NAME cli.info COMMAND volumescope_cli info ${cli_volume})
+    add_test(NAME cli.slice COMMAND volumescope_cli slice ${cli_volume} ${cli_dir}/slice.png --axis x)
+    add_test(NAME cli.filter_cpu
+             COMMAND volumescope_cli filter ${cli_volume} ${cli_dir}/out --median --cpu --type uint16)
+    add_test(NAME cli.read_filter_output
+             COMMAND volumescope_cli info ${cli_dir}/out/procedural_median_48x48x48_uint16.raw)
+    add_test(NAME cli.rejects_unknown_option COMMAND volumescope_cli info ${cli_volume} --bogus)
+    add_test(NAME cli.render COMMAND volumescope_cli render ${cli_volume} ${cli_dir}/render.png
+             --width 160 --height 90)
+    add_test(NAME cli.render_stream COMMAND volumescope_cli render ${cli_volume} ${cli_dir}/stream.png
+             --width 160 --height 90 --stream --cache-mb 1)
+    set_tests_properties(cli.info cli.slice cli.filter_cpu cli.rejects_unknown_option cli.render
+                         cli.render_stream PROPERTIES FIXTURES_REQUIRED cli_volume)
+    set_tests_properties(cli.filter_cpu PROPERTIES FIXTURES_SETUP cli_filtered)
+    set_tests_properties(cli.read_filter_output PROPERTIES FIXTURES_REQUIRED cli_filtered)
+    set_tests_properties(cli.rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(cli.render cli.render_stream PROPERTIES LABELS gpu)
 endif()

@@ -2,6 +2,7 @@
 #include "core/CpuFilters.h"
 #include "core/Procedural.h"
 #include "core/RawLoader.h"
+#include "core/Slice.h"
 #include "core/TransferFunction.h"
 #include "core/VolumeSource.h"
 #include "gpu/Filters.h"
@@ -42,7 +43,21 @@ struct Settings {
     float renderScale = 1.0f;
     float sigma = 1.5f;
     int preset = 1;
-    int filter = 0; ///< 0 Gaussian, 1 median, 2 Sobel.
+    int filter = 0;      ///< 0 Gaussian, 1 median, 2 Sobel.
+    int sliceAxis = 2;   ///< 0 sagittal (x), 1 coronal (y), 2 axial (z).
+    int sliceIndex = -1; ///< -1: middle of the volume.
+    float sliceLow = 0.0f;
+    float sliceHigh = 1.0f;
+};
+
+/// What the slice texture currently shows; a new slice is extracted only when this changes.
+struct SliceKey {
+    int axis = -1;
+    int index = -1;
+    float low = 0.0f;
+    float high = 0.0f;
+    int volumeVersion = -1;
+    friend bool operator==(const SliceKey&, const SliceKey&) = default;
 };
 
 /// OpenGL texture that shows the CUDA render. Uses only GL 1.1 entry points,
@@ -290,6 +305,11 @@ int run(int argc, char** argv) {
     const vs::Spacing spacing = streamSource ? streamSource->spacing() : current.spacing();
 
     DisplayTexture display;
+    DisplayTexture sliceTexture;
+    SliceKey sliceKey;
+    int sliceWidth = 1;
+    int sliceHeight = 1;
+    int volumeVersion = 0; ///< Bumped whenever a filter replaces the in-memory volume.
     std::vector<std::uint32_t> pixels;
     float renderMs = 0.0f;
     int renderWidth = 0;
@@ -402,6 +422,7 @@ int run(int argc, char** argv) {
                     break;
                 }
                 volumeTexture = vs::gpu::VolumeTexture(current);
+                ++volumeVersion;
                 status = "GPU " + filterName + ": " + std::to_string(gpuMs) + " ms (kernels only)";
             }
             ImGui::SameLine();
@@ -420,12 +441,14 @@ int run(int argc, char** argv) {
                 }
                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
                 volumeTexture = vs::gpu::VolumeTexture(current);
+                ++volumeVersion;
                 status = "CPU " + filterName + ": " + std::to_string(elapsed.count()) + " ms (all threads)";
             }
             ImGui::SameLine();
             if (ImGui::Button("Reset")) {
                 current = original;
                 volumeTexture = vs::gpu::VolumeTexture(current);
+                ++volumeVersion;
                 status = "Volume reset";
             }
             ImGui::TextWrapped("%s", status.c_str());
@@ -433,6 +456,39 @@ int run(int argc, char** argv) {
 
         ImGui::SeparatorText("Controls");
         ImGui::TextUnformatted("Left drag: orbit    Scroll: zoom");
+        ImGui::End();
+
+        // Axial / coronal / sagittal slices. In streaming mode they are read straight from the
+        // memory-mapped file, so even a volume that never fits in memory can be browsed.
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 392.0f, 12.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_FirstUseEver);
+        ImGui::Begin("Slices");
+        constexpr const char* kAxisNames[] = {"Sagittal (x)", "Coronal (y)", "Axial (z)"};
+        ImGui::Combo("Plane", &settings.sliceAxis, kAxisNames, 3);
+        const auto axis = static_cast<vs::SliceAxis>(settings.sliceAxis);
+        const int count = vs::sliceCount(dims, axis);
+        if (settings.sliceIndex < 0 || settings.sliceIndex >= count) {
+            settings.sliceIndex = count / 2;
+        }
+        ImGui::SliderInt("Slice", &settings.sliceIndex, 0, count - 1);
+        ImGui::DragFloatRange2("Window", &settings.sliceLow, &settings.sliceHigh, 0.005f, 0.0f, 1.0f, "%.2f");
+        settings.sliceHigh = std::max(settings.sliceHigh, settings.sliceLow + 0.01f);
+
+        const SliceKey key{settings.sliceAxis, settings.sliceIndex, settings.sliceLow, settings.sliceHigh,
+                           volumeVersion};
+        if (key != sliceKey) {
+            const vs::Slice slice = streamSource ? vs::extractSlice(*streamSource, axis, settings.sliceIndex)
+                                                 : vs::extractSlice(current, axis, settings.sliceIndex);
+            sliceTexture.upload(slice.width, slice.height,
+                                vs::toGrayscaleRgba(slice, settings.sliceLow, settings.sliceHigh));
+            sliceWidth = slice.width;
+            sliceHeight = slice.height;
+            sliceKey = key;
+        }
+        const float imageWidth = ImGui::GetContentRegionAvail().x;
+        ImGui::Image(static_cast<ImTextureID>(sliceTexture.id()),
+                     ImVec2(imageWidth, imageWidth * static_cast<float>(sliceHeight) / static_cast<float>(sliceWidth)));
+        ImGui::Text("%d x %d pixels", sliceWidth, sliceHeight);
         ImGui::End();
 
         ImGui::Render();
