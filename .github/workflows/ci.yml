@@ -27,3 +27,43 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure --label-exclude gpu
+
+  windows:
+    name: Windows (MSVC 2022, CUDA 12.8, build + CPU tests)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: network
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=86
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --label-exclude gpu
+
+  docker:
+    name: Docker image (build + smoke test of the CLI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --build-arg CUDA_ARCHITECTURES=86 -t volumescope .
+
+      # No GPU on the runner: exercise the commands that run on the CPU.
+      - name: Smoke test
+        run: |
+          mkdir -p out
+          docker run --rm -v "$PWD/out:/data" --entrypoint volumescope_gen volumescope --size 64 --out /data
+          docker run --rm -v "$PWD/out:/data" volumescope info /data/procedural_64x64x64_uint8.raw
+          docker run --rm -v "$PWD/out:/data" volumescope slice /data/procedural_64x64x64_uint8.raw /data/slice.png
+          docker run --rm -v "$PWD/out:/data" volumescope filter /data/procedural_64x64x64_uint8.raw /data/filtered --median --cpu
+          ls -l out out/filtered

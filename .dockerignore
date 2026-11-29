@@ -1,0 +1,11 @@
+build/
+out/
+data/
+docs/
+tests/
+.git/
+.github/
+.vs/
+.vscode/
+.idea/
+imgui.ini
