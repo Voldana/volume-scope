@@ -14,7 +14,8 @@ Supported types: `uint8`, `uint16`, `float32` (alias `float`).
 
 - Open SciVis Datasets: https://klacansky.com/open-scivis-datasets/ (CT and MRI scans, simulations; a few MB up to many GB)
   - Small, good first tests: `bonsai`, `foot`, `engine`, `skull`
-  - Large, for out-of-core streaming (stage 3): `kingsnake`, `chameleon`, `richtmyer_meshkov`
+  - Large, for out-of-core streaming (`--stream`): `kingsnake`, `chameleon`, `richtmyer_meshkov`
+- Or generate one: `volumescope_gen --size 1024 --out data` writes a 1 GB procedural volume here.
 
 Run:
 

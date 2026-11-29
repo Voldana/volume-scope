@@ -3,8 +3,11 @@
 
 A desktop viewer for large 3D scan data (CT, MRI, ultrasound, simulations), written in modern C++20 and CUDA.
 It loads a scalar volume, processes it on the GPU, and renders it interactively with CUDA ray marching.
+Volumes larger than the GPU memory budget are rendered out of core: the volume is split into bricks and only the
+bricks that rays actually reach are streamed to the GPU. A headless CLI (also packaged as a Docker image) runs the
+same processing and rendering on servers without a display.
 
-> Status: stages 1 and 2 in progress. See the roadmap below.
+> Status: stages 1 to 4 in progress. See the roadmap below.
 
 ![VolumeScope rendering the procedural test volume with the Bone transfer function](docs/images/viewer-bone.png)
 
@@ -21,6 +24,21 @@ volumescope --preset 0 --density 120 --screenshot docs/images/viewer-grayscale.p
 volumescope --preset 1 --blur 3 --screenshot docs/images/viewer-gpu-blur.png
 ```
 
+**Out-of-core streaming:** a 1024³ volume (1 GB file) rendered through a 512 MB brick cache. 89% of the bricks are
+empty under the transfer function and are never loaded:
+
+![Streaming a 1 GB volume through a 512 MB GPU brick cache](docs/images/viewer-streaming.png)
+
+```
+volumescope_gen --size 1024 --out data
+volumescope data/procedural_1024x1024x1024_uint8.raw --stream --cache-mb 512 --screenshot docs/images/viewer-streaming.png
+```
+
+**Slice views:** axial, coronal and sagittal slices with a display window, next to the 3D view. In streaming mode they
+are read straight from the memory-mapped file:
+
+![Axial slice of the streamed volume next to the 3D view](docs/images/viewer-slices.png)
+
 ## Features
 
 - **CUDA volume ray marching**: front-to-back compositing, opacity correction, early ray termination,
@@ -30,9 +48,18 @@ volumescope --preset 1 --blur 3 --screenshot docs/images/viewer-gpu-blur.png
   filter and 3D Sobel gradient magnitude in CUDA, each validated against a CPU reference.
 - **Benchmarks**: `volumescope_bench` times every filter on 1 CPU thread, all CPU threads and the GPU, and checks
   the GPU output against the CPU reference.
+- **Out-of-core rendering** (`--stream`): memory-mapped files, 32³ bricks with a one-voxel apron, a 16-bit GPU
+  brick atlas with LRU eviction, a page table, GPU feedback of the bricks rays touch, asynchronous uploads from
+  pinned memory on a separate CUDA stream, empty-space skipping driven by the transfer function, and a
+  low-resolution preview while bricks stream in. The streamed image matches the in-core renderer (tested).
 - **Raw volume loader**: Open SciVis naming convention, `uint8` / `uint16` / `float32`, normalized to [0, 1].
-- **Desktop UI**: GLFW + Dear ImGui, orbit camera, live render settings and timings, PNG screenshots.
-- **Tests and CI**: GoogleTest for CPU code and GPU code (GPU tests skip when no device), GitHub Actions on Linux.
+- **Desktop UI**: GLFW + Dear ImGui, orbit camera, live render settings and timings, axial / coronal / sagittal
+  slice views, PNG screenshots.
+- **Headless CLI** (`volumescope_cli`): `info`, `slice`, `filter` and `render` without a window or OpenGL, for
+  scripts, servers and containers. Writes filtered volumes back as raw files and renders to PNG.
+- **Docker image**: multi-stage build (CUDA devel image to compile, CUDA runtime image to run).
+- **Tests and CI**: GoogleTest for CPU and GPU code (GPU tests skip when no device), end-to-end CTest runs of the
+  CLI, and GitHub Actions jobs for Linux, Windows and the Docker image.
 
 ## Building
 
@@ -60,17 +87,55 @@ ctest --preset linux-release
 Without a file argument the viewer opens a procedural test volume. See [data/README.md](data/README.md) for datasets.
 
 Command-line options: `--preset N` (0 Grayscale, 1 Bone, 2 Heat), `--density D`, `--blur SIGMA` (GPU Gaussian at
-startup), `--screenshot out.png` (render a few frames, save the window as PNG, exit).
+startup), `--stream` (out-of-core rendering), `--cache-mb MB` (brick cache size, default 256),
+`--screenshot out.png` (render until the view settles, save the window as PNG, exit).
+
+`volumescope_gen --size N --out DIR` writes a procedural `N³` uint8 volume slice by slice, for trying streaming
+without downloading a large dataset.
+
+### Headless CLI
+
+```
+volumescope_cli info   data/procedural_1024x1024x1024_uint8.raw
+volumescope_cli slice  data/procedural_1024x1024x1024_uint8.raw slice.png --axis z
+volumescope_cli filter data/bonsai_256x256x256_uint8.raw out --gaussian 1.5 --type uint16
+volumescope_cli render data/procedural_1024x1024x1024_uint8.raw render.png --stream --cache-mb 512 --preset 2
+```
+
+- `info` prints size, type and how many 32³ bricks each transfer-function preset would skip (one pass over the file).
+- `slice` writes one slice as a grayscale PNG, reading only that slice from the memory-mapped file.
+- `filter` applies the Gaussian, median or Sobel filter (GPU by default, `--cpu` for the multithreaded CPU version)
+  and writes the result as a raw file named so the tools can read it back.
+- `render` ray marches to a PNG; with `--stream` it streams bricks until the view is at full resolution.
+
+`info`, `slice` and `filter --cpu` never touch the GPU. Example output of `render` (1 GB volume, 512 MB cache):
+
+![Headless streamed render, Heat transfer function](docs/images/cli-render-stream.png)
+
+### Docker
+
+```
+docker build -t volumescope .
+docker run --rm -v "$PWD/data:/data" volumescope info /data/bonsai_256x256x256_uint8.raw
+docker run --rm --gpus all -v "$PWD/data:/data" volumescope render /data/bonsai_256x256x256_uint8.raw /data/out.png
+```
+
+GPU commands need `--gpus all` and the NVIDIA Container Toolkit on the host. The image contains `volumescope_cli`
+(the entry point), `volumescope_gen` and `volumescope_bench`.
 
 ## Architecture
 
 ```
 src/
-  core/   CPU only: Volume, raw loader, transfer functions, reference filters, procedural data
-  gpu/    CUDA: RAII device buffers and textures, ray marcher, filters
+  core/   CPU only: Volume, raw loader, memory-mapped sources, bricking, LRU brick cache, transfer functions,
+          reference filters, procedural data
+  gpu/    CUDA: RAII device/pinned buffers, streams, events and textures, ray marchers, filters, brick atlas,
+          streaming renderer
   app/    GLFW + ImGui viewer
-  bench/  CPU vs GPU filter benchmarks
-tests/    GoogleTest (CPU tests + GPU tests labelled "gpu")
+  cli/    volumescope_cli: headless info / slice / filter / render
+  bench/  CPU vs GPU filter benchmarks and the streaming benchmark
+  tools/  volumescope_gen (large procedural volumes)
+tests/    GoogleTest (CPU tests + GPU tests labelled "gpu"); CLI end-to-end tests are defined in CMakeLists.txt
 ```
 
 Design choices:
@@ -78,7 +143,23 @@ Design choices:
 - **RAII for every GPU resource** (`DeviceBuffer<T>`, `VolumeTexture`, `TransferTexture`, `GpuTimer`): move-only,
   no leaks on exceptions, CUDA errors become `vs::gpu::CudaError` exceptions.
 - **CPU reference implementations** for every GPU algorithm, so correctness is tested, not assumed.
-- **`core` has no CUDA dependency**, so loaders and algorithms can be reused by a headless tool.
+- **`core` has no CUDA dependency**, so loaders and algorithms can be reused by a headless tool. The cache policy
+  (`BrickCache`) and the bricking code are plain C++ and unit-tested without a GPU.
+
+### How streaming works
+
+1. **Index (once):** one parallel pass over the memory-mapped file records each brick's value range (apron
+   included) and builds a small box-filtered preview volume.
+2. **Classify:** a brick whose value range maps to zero opacity in the transfer function is marked empty. Rays skip
+   it in one step and it is never loaded. Changing the transfer function re-classifies bricks.
+3. **Render:** each sample looks its brick up in a page table: resident bricks are sampled from the atlas, missing
+   ones from the preview. Samples stay on the same lattice as the in-core renderer, so the settled image matches it.
+4. **Feedback:** the kernel marks every brick it touches. The host refreshes the LRU order of resident bricks and
+   sorts missing ones by distance to the camera.
+5. **Stream:** missing bricks are read on all CPU threads into pinned memory, copied in one bulk transfer on a
+   separate stream, and scattered into their atlas slots by a kernel through a surface object. The page table is
+   updated last on that stream, and the next frame waits on its event. Bricks used in the current frame are never
+   evicted: if the view needs more than the cache holds, the rest stays on the preview instead of thrashing.
 
 ## Benchmarks
 
@@ -108,6 +189,40 @@ Reproduce with:
 build\windows-vs\Release\volumescope_bench.exe --size 256 --sigma 1.5 --runs 10
 ```
 
+### Out-of-core streaming
+
+1024³ uint8 volume (1 GB file, 2 GB as 16-bit bricks), 32³ bricks, Bone transfer function, 1280×720,
+NVIDIA GeForce RTX 5070 Ti, file in the OS page cache.
+
+| | 256 MB cache | 512 MB cache |
+|---|---|---|
+| Index build (value ranges + preview, one pass) | 0.35 s | 0.34 s |
+| Bricks never loaded (empty under the transfer function) | 29,032 of 32,768 (89%) | 29,032 of 32,768 (89%) |
+| First frame, from the preview | 0.9 ms | 0.9 ms |
+| Until the view settles | 14 frames, 98 ms | 16 frames, 111 ms |
+| Result | cache full: rest of the view drawn from the preview | full resolution |
+| Streamed for the first view | 256 MB | 277 MB |
+| Upload throughput (pinned memory, bulk copy + scatter kernel) | 19 GB/s | 18 GB/s |
+| Ray march, settled | 1.40 ms | 1.42 ms |
+| Full orbit (120 frames): streamed / saturated frames | 60 MB / 120 | 3 MB / 0 |
+
+Notes:
+
+- **The first upload path was 30× slower.** Copying each brick into the CUDA array with its own `cudaMemcpy3DAsync`
+  reached only 0.6 GB/s. One bulk copy into linear device memory plus a scatter kernel brought it to 18-19 GB/s.
+- **"Larger than GPU memory" here means larger than the memory budget given to the renderer** (256 or 512 MB), not
+  larger than the card's 16 GB. The code path is the same, but a dataset bigger than physical GPU memory, and cold
+  reads from disk instead of the page cache, have not been benchmarked yet.
+- **Brick reads happen on the render thread between frames** (on all cores, about 4 ms per batch). A background
+  loader thread would keep the frame rate steady while reading from a slow disk.
+
+Reproduce with:
+
+```
+volumescope_gen --size 1024 --out data
+volumescope_bench --stream data/procedural_1024x1024x1024_uint8.raw --cache-mb 256
+```
+
 ## Roadmap
 
 **Stage 1: core viewer**
@@ -124,11 +239,14 @@ build\windows-vs\Release\volumescope_bench.exe --size 256 --sigma 1.5 --runs 10
 - [ ] Keep data on the GPU between filters (filter chains without host round trips)
 
 **Stage 3: large data**
-- [ ] Memory-mapped loading
-- [ ] Brick the volume, stream visible bricks into an LRU cache on the GPU with async CUDA streams and pinned memory
-- [ ] Level of detail; render a volume larger than GPU memory
+- [x] Memory-mapped loading
+- [x] Brick the volume, stream visible bricks into an LRU cache on the GPU with async CUDA streams and pinned memory
+- [x] Empty-space skipping from per-brick value ranges and the transfer function
+- [x] Low-resolution preview while bricks stream in
+- [ ] Background loader thread, so slow disks never stall a frame
+- [ ] Multi-level LOD (coarser bricks for distant regions) and a benchmark on a dataset larger than GPU memory
 
 **Stage 4: polish**
-- [ ] Axial / sagittal / coronal slice views
-- [ ] Headless processing CLI + Dockerfile
-- [ ] Windows CI job
+- [x] Axial / sagittal / coronal slice views
+- [x] Headless processing CLI + Dockerfile
+- [x] Windows CI job
