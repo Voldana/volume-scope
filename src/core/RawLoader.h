@@ -32,4 +32,12 @@ struct RawInfo {
 /// Same as above, with dimensions and type taken from the file name.
 [[nodiscard]] Volume loadRaw(const std::filesystem::path& path);
 
+/// Open SciVis file name for a volume, e.g. rawFilename("bonsai", {256, 256, 256}, UInt8)
+/// gives "bonsai_256x256x256_uint8.raw", so loadRaw() can read the file back without extra metadata.
+[[nodiscard]] std::string rawFilename(std::string_view name, Dims dims, VoxelType type);
+
+/// Writes a volume (values in [0, 1]) as a headerless raw file. uint8 and uint16 are quantized
+/// with rounding (values outside [0, 1] are clamped); float32 is written unchanged.
+void saveRaw(const std::filesystem::path& path, const Volume& volume, VoxelType type);
+
 } // namespace vs
