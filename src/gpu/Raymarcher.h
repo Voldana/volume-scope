@@ -27,22 +27,35 @@ struct RenderParams {
     float brightness = 1.0f;
     int maxSteps = 4096;
     Vec3 background{0.06f, 0.06f, 0.08f};
+
+    /// Blinn-Phong lighting from the density gradient (central differences), with a headlight
+    /// at the camera. Gradients are only computed for samples that are not fully transparent.
+    bool shading = true;
+    float ambient = 0.35f;
+    float diffuse = 0.75f;
+    float specular = 0.3f;
+    float shininess = 24.0f;
 };
 
 /// Fits the volume's physical extent into a box centred on the origin whose longest side is 1,
 /// and sets the step size to `samplesPerVoxel` samples per voxel along the longest axis.
 void fitVolume(RenderParams& params, Dims dims, Spacing spacing, float samplesPerVoxel = 1.0f);
 
-/// Front-to-back emission/absorption ray marcher. Renders into a device image and
-/// copies RGBA8 pixels (row 0 = top) back to the host.
+/// Front-to-back emission/absorption ray marcher. Renders RGBA8 pixels (row 0 = top) into a
+/// device image, which can be displayed straight from the GPU or copied to the host.
 class Raymarcher {
 public:
     void resize(int width, int height);
 
-    /// `pixels` must hold width * height values. Returns the kernel time in milliseconds.
+    /// Renders into deviceImage() without copying it to the host. `volume` must be a texture backed
+    /// by a 3D CUDA array (e.g. VolumeTexture). Returns the kernel time in milliseconds.
+    float render(cudaTextureObject_t volume, cudaTextureObject_t transfer, const RenderParams& params);
+
+    /// Same, then copies the image into `pixels`, which must hold width * height values.
     float render(cudaTextureObject_t volume, cudaTextureObject_t transfer, const RenderParams& params,
                  std::span<std::uint32_t> pixels);
 
+    [[nodiscard]] const std::uint32_t* deviceImage() const noexcept { return image_.get(); }
     [[nodiscard]] int width() const noexcept { return width_; }
     [[nodiscard]] int height() const noexcept { return height_; }
 
