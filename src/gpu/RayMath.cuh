@@ -17,7 +17,13 @@ struct KernelParams {
     float3 boxMin, boxMax, background;
     float tanHalfFov, aspect, stepSize, densityScale, brightness;
     int maxSteps;
+    int shading;
+    float ambient, diffuse, specular, shininess;
 };
+
+/// Offset (in voxels) for gradient central differences. Half a voxel keeps every gradient sample
+/// inside a brick's one-voxel apron, so bricked and in-core rendering compute identical normals.
+constexpr float kGradientOffset = 0.5f;
 
 __host__ __device__ inline float3 operator+(float3 a, float3 b) {
     return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
@@ -59,6 +65,29 @@ __device__ inline float4 classify(cudaTextureObject_t transfer, float density) {
     return tex1D<float4>(transfer, density * ((kTableSize - 1.0f) / kTableSize) + 0.5f / kTableSize);
 }
 
+/// Gradient of the density at voxel coordinate v by central differences. `sample(v)` returns the
+/// interpolated density at a voxel coordinate.
+template <typename Sample> __device__ inline float3 gradientAt(float3 v, const Sample& sample) {
+    constexpr float h = kGradientOffset;
+    return make_float3(sample(make_float3(v.x + h, v.y, v.z)) - sample(make_float3(v.x - h, v.y, v.z)),
+                       sample(make_float3(v.x, v.y + h, v.z)) - sample(make_float3(v.x, v.y - h, v.z)),
+                       sample(make_float3(v.x, v.y, v.z + h)) - sample(make_float3(v.x, v.y, v.z - h)));
+}
+
+/// Blinn-Phong with a headlight (light at the camera, so the half vector equals the light
+/// direction) and two-sided lighting, since volume "surfaces" have no inside or outside.
+__device__ inline float4 shade(float4 sample, float3 gradient, float3 dir, const KernelParams& p) {
+    const float length2 = gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z;
+    if (length2 < 1e-6f) {
+        return sample; // Homogeneous region: no meaningful normal, keep the unlit colour.
+    }
+    const float3 n = gradient * rsqrtf(length2);
+    const float nDotL = fabsf(n.x * dir.x + n.y * dir.y + n.z * dir.z);
+    const float lit = p.ambient + p.diffuse * nDotL;
+    const float highlight = p.specular * __powf(nDotL, p.shininess);
+    return make_float4(sample.x * lit + highlight, sample.y * lit + highlight, sample.z * lit + highlight, sample.w);
+}
+
 /// Front-to-back compositing with opacity correction. Returns false once the ray is opaque.
 __device__ inline bool composite(float4 sample, const KernelParams& p, float3& color, float& alpha) {
     const float a = 1.0f - __expf(-sample.w * p.densityScale * p.stepSize);
@@ -82,10 +111,24 @@ inline float3 toFloat3(Vec3 v) {
 }
 
 inline KernelParams makeKernelParams(const RenderParams& r) {
-    return KernelParams{toFloat3(r.eye),    toFloat3(r.forward), toFloat3(r.right),      toFloat3(r.up),
-                        toFloat3(r.boxMin), toFloat3(r.boxMax),  toFloat3(r.background), r.tanHalfFov,
-                        r.aspect,           r.stepSize,          r.densityScale,         r.brightness,
-                        r.maxSteps};
+    return KernelParams{toFloat3(r.eye),
+                        toFloat3(r.forward),
+                        toFloat3(r.right),
+                        toFloat3(r.up),
+                        toFloat3(r.boxMin),
+                        toFloat3(r.boxMax),
+                        toFloat3(r.background),
+                        r.tanHalfFov,
+                        r.aspect,
+                        r.stepSize,
+                        r.densityScale,
+                        r.brightness,
+                        r.maxSteps,
+                        r.shading ? 1 : 0,
+                        r.ambient,
+                        r.diffuse,
+                        r.specular,
+                        r.shininess};
 }
 
 } // namespace vs::gpu::detail
