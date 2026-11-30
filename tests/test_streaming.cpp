@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -74,11 +75,13 @@ TEST(BrickAtlas, RoundTripsABrickThroughASlot) {
     for (std::size_t i = 0; i < bricks.size(); ++i) {
         bricks.get()[i] = static_cast<std::uint16_t>(i * 101);
     }
-    vs::gpu::PinnedBuffer<int> slots(2);
-    slots.get()[0] = 7;
-    slots.get()[1] = 2;
+    vs::gpu::PinnedBuffer<int> batch(4); // Slots 7 and 2, filled from pool buffers 0 and 1.
+    batch.get()[0] = 7;
+    batch.get()[1] = 2;
+    batch.get()[2] = 0;
+    batch.get()[3] = 1;
     const vs::gpu::CudaStream stream;
-    atlas.uploadBatchAsync(bricks.span(), slots.span(), stream.get());
+    atlas.uploadBatchAsync(bricks.get(), batch.span(), stream.get());
     stream.synchronize();
 
     std::vector<std::uint16_t> back(kVoxels);
@@ -105,14 +108,39 @@ TEST(StreamingRenderer, ConvergesToTheInCoreRender) {
     (void)streamer.render(transferTexture.handle(), paramsFor(volume.dims()), pixels);
     EXPECT_GT(streamer.stats().bricksMissing, 0); // First frame comes from the preview.
     for (int frame = 0; frame < 20 && !streamer.converged(); ++frame) {
+        streamer.waitForLoads(); // Deterministic: every frame gets all the bricks requested before it.
         (void)streamer.render(transferTexture.handle(), paramsFor(volume.dims()), pixels);
     }
     ASSERT_TRUE(streamer.converged());
     EXPECT_GT(streamer.stats().bricksEmpty, 0); // The corners of the test volume are empty.
     EXPECT_LT(streamer.stats().bricksResident, streamer.stats().bricksTotal - streamer.stats().bricksEmpty + 1);
 
-    // Same samples, 16-bit instead of float storage: at most a couple of 8-bit levels apart.
-    EXPECT_LE(maxChannelDiff(pixels, renderInCore(volume, transfer)), 2);
+    // Same samples and the same gradient samples (shading is on by default), 16-bit instead of float
+    // storage: at most a few 8-bit levels apart.
+    EXPECT_LE(maxChannelDiff(pixels, renderInCore(volume, transfer)), 3);
+}
+
+TEST(StreamingRenderer, ConvergesWithBackgroundLoadingAlone) {
+    REQUIRE_CUDA();
+    const vs::Volume volume = vs::makeTestVolume({64, 64, 64});
+    const vs::TransferFunction transfer = vs::TransferFunction::preset(1);
+    const vs::gpu::TransferTexture transferTexture(transfer);
+
+    vs::gpu::StreamingConfig config;
+    config.brickSize = 16;
+    config.loaderThreads = 2;
+    vs::gpu::StreamingRenderer streamer(std::make_shared<vs::MemoryVolumeSource>(volume), transfer, config);
+    streamer.resize(kImageSize, kImageSize);
+
+    // No waiting: frames keep rendering while the readers work, as in the viewer.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    int frames = 0;
+    do {
+        (void)streamer.render(transferTexture.handle(), paramsFor(volume.dims()));
+        ++frames;
+    } while (!streamer.converged() && std::chrono::steady_clock::now() < deadline);
+    EXPECT_TRUE(streamer.converged()) << "after " << frames << " frames";
+    EXPECT_EQ(streamer.stats().bricksQueued, 0);
 }
 
 TEST(StreamingRenderer, SmallCacheSaturatesWithoutThrashing) {
@@ -132,10 +160,12 @@ TEST(StreamingRenderer, SmallCacheSaturatesWithoutThrashing) {
     for (int frame = 0; frame < 5; ++frame) {
         (void)streamer.render(transferTexture.handle(), paramsFor(volume.dims()), pixels);
         EXPECT_LE(streamer.stats().bricksResident, 4);
+        streamer.waitForLoads();
     }
     EXPECT_TRUE(streamer.stats().saturated);
     EXPECT_FALSE(streamer.converged());
     EXPECT_EQ(streamer.stats().bricksUploaded, 0); // Saturated: nothing left to evict, so no churn.
+    EXPECT_EQ(streamer.stats().bricksQueued, 0);   // ...and nothing is read just to be thrown away.
 }
 
 TEST(StreamingRenderer, SkipsBricksThatTheTransferFunctionHides) {
@@ -161,5 +191,35 @@ TEST(StreamingRenderer, SkipsBricksThatTheTransferFunctionHides) {
     EXPECT_LT(streamer.stats().bricksEmpty, streamer.stats().bricksTotal);
     const vs::gpu::TransferTexture visibleTexture(visible);
     (void)streamer.render(visibleTexture.handle(), paramsFor(volume.dims()), pixels);
+    EXPECT_GT(streamer.stats().bricksMissing, 0);
+    streamer.waitForLoads();
+    (void)streamer.render(visibleTexture.handle(), paramsFor(volume.dims()), pixels);
     EXPECT_GT(streamer.stats().bricksUploaded, 0);
+}
+
+TEST(Raymarcher, ShadingChangesColourButNotCoverage) {
+    REQUIRE_CUDA();
+    const vs::Volume volume = vs::makeTestVolume({48, 48, 48});
+    const vs::gpu::VolumeTexture texture(volume);
+    const vs::gpu::TransferTexture transferTexture(vs::TransferFunction::preset(1));
+    vs::gpu::Raymarcher raymarcher;
+    raymarcher.resize(kImageSize, kImageSize);
+
+    vs::gpu::RenderParams params = paramsFor(volume.dims());
+    std::vector<std::uint32_t> shaded(kImageSize * kImageSize);
+    std::vector<std::uint32_t> flat(kImageSize * kImageSize);
+    params.shading = true;
+    (void)raymarcher.render(texture.handle(), transferTexture.handle(), params, shaded);
+    params.shading = false;
+    (void)raymarcher.render(texture.handle(), transferTexture.handle(), params, flat);
+
+    EXPECT_GT(maxChannelDiff(shaded, flat), 10); // Lighting visibly changes the image...
+    const std::uint32_t background = flat.front();
+    for (std::size_t i = 0; i < flat.size(); ++i) {
+        // ...but not where the image shows background: shading never changes opacity. Pixels whose rays
+        // cross almost transparent data may move by one 8-bit level.
+        if (flat[i] == background) {
+            ASSERT_LE(maxChannelDiff({shaded[i]}, {background}), 1) << "pixel " << i;
+        }
+    }
 }

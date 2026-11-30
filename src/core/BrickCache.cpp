@@ -54,6 +54,18 @@ std::optional<BrickCache::Insertion> BrickCache::insert(int brick, long long fra
     return result;
 }
 
+int BrickCache::availableSlots(long long frame) const {
+    int available = static_cast<int>(freeSlots_.size());
+    // The list is ordered by recency, so bricks used in `frame` sit at the front: count from the back.
+    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+        if (entries_.at(*it).lastUsed >= frame) {
+            break;
+        }
+        ++available;
+    }
+    return available;
+}
+
 void BrickCache::clear() {
     lru_.clear();
     entries_.clear();

@@ -47,6 +47,7 @@ add_library(volumescope_core STATIC
     src/core/VolumeSource.cpp
     src/core/Bricking.cpp
     src/core/BrickCache.cpp
+    src/core/BrickLoader.cpp
     src/core/Slice.cpp)
 target_include_directories(volumescope_core PUBLIC src)
 find_package(Threads REQUIRED)

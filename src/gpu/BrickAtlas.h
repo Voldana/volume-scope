@@ -33,11 +33,12 @@ public:
     /// GPU memory used by the atlas itself.
     [[nodiscard]] std::size_t sizeBytes() const noexcept;
 
-    /// Copies bricks (storedSize^3 values each, x fastest, back to back) into the given slots,
-    /// asynchronously on `stream`: one bulk host-to-device copy, then one kernel that scatters the
-    /// bricks into their slots. Both spans should be pinned memory and must stay unchanged until
-    /// the stream has finished the work.
-    void uploadBatchAsync(std::span<const std::uint16_t> bricks, std::span<const int> slots, cudaStream_t stream);
+    /// Copies bricks into slots asynchronously on `stream`. `pool` is pinned host memory holding
+    /// bricks of storedSize^3 values (x fastest) back to back. `batch` holds n slot indices followed by
+    /// the n pool buffer indices to copy into them, and must be pinned too. One kernel reads the bricks
+    /// straight from the pinned pool (zero-copy over PCIe) and writes them into their slots. Neither
+    /// may change until the stream has finished the work.
+    void uploadBatchAsync(const std::uint16_t* pool, std::span<const int> batch, cudaStream_t stream);
 
     /// Reads one slot back (synchronous; used by tests).
     void download(int slot, std::span<std::uint16_t> out) const;
@@ -52,8 +53,7 @@ private:
     int slotCount_ = 0;
     int maxBatch_ = 0;
     Dims slotGrid_{};
-    DeviceBuffer<std::uint16_t> staging_;
-    DeviceBuffer<int> stagingSlots_;
+    DeviceBuffer<int> batch_; ///< Slots and pool buffers of the batch being uploaded.
 };
 
 } // namespace vs::gpu

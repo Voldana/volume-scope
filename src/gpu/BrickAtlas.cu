@@ -9,28 +9,48 @@
 namespace vs::gpu {
 namespace {
 
-/// One thread per voxel of the batch: reads are coalesced from the linear staging buffer,
-/// writes go to the brick's slot in the atlas array through the surface object.
-__global__ void scatterBricks(const std::uint16_t* staging, const int* slots, int count, int s, int3 slotGrid,
+/// Reads come straight from pinned host memory over PCIe (zero-copy); writes go to each brick's
+/// slot in the atlas array through the surface object. `batch` holds the slots, then the pool
+/// buffer of each brick. Each thread moves `Width` consecutive voxels: PCIe reads are only efficient
+/// when they are wide, so bricks whose size allows it use 16-byte loads (8 voxels per thread).
+template <int Width>
+__global__ void scatterBricks(const std::uint16_t* pool, const int* batch, int count, int s, int3 slotGrid,
                               cudaSurfaceObject_t surface) {
     const std::size_t perBrick = static_cast<std::size_t>(s) * s * s;
-    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= perBrick * static_cast<std::size_t>(count)) {
+    const std::size_t first = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * Width;
+    if (first >= perBrick * static_cast<std::size_t>(count)) {
         return;
     }
-    const int k = static_cast<int>(index / perBrick);
-    const int local = static_cast<int>(index % perBrick);
-    const int lx = local % s;
-    const int ly = (local / s) % s;
-    const int lz = local / (s * s);
+    // perBrick is a multiple of Width, so a thread's voxels never straddle two bricks.
+    const int k = static_cast<int>(first / perBrick);
+    const int local = static_cast<int>(first % perBrick);
+    const std::uint16_t* source = pool + static_cast<std::size_t>(batch[count + k]) * perBrick + local;
 
-    const int slot = slots[k];
+    std::uint16_t values[Width];
+    if constexpr (Width == 8) {
+        const uint4 wide = *reinterpret_cast<const uint4*>(source); // One 16-byte PCIe read.
+        const unsigned int words[4] = {wide.x, wide.y, wide.z, wide.w};
+        for (int i = 0; i < 4; ++i) {
+            values[2 * i] = static_cast<std::uint16_t>(words[i] & 0xFFFFu);
+            values[2 * i + 1] = static_cast<std::uint16_t>(words[i] >> 16);
+        }
+    } else {
+        values[0] = source[0];
+    }
+
+    const int slot = batch[k];
     const int sx = slot % slotGrid.x;
     const int sy = (slot / slotGrid.x) % slotGrid.y;
     const int sz = slot / (slotGrid.x * slotGrid.y);
-    // Surface x coordinates are in bytes.
-    surf3Dwrite(staging[index], surface, (sx * s + lx) * static_cast<int>(sizeof(std::uint16_t)), sy * s + ly,
-                sz * s + lz);
+    for (int i = 0; i < Width; ++i) {
+        const int voxel = local + i;
+        const int lx = voxel % s;
+        const int ly = (voxel / s) % s;
+        const int lz = voxel / (s * s);
+        // Surface x coordinates are in bytes.
+        surf3Dwrite(values[i], surface, (sx * s + lx) * static_cast<int>(sizeof(std::uint16_t)), sy * s + ly,
+                    sz * s + lz);
+    }
 }
 
 /// Smallest slot grid with at least `slots` cells whose axes fit the 3D texture limits,
@@ -103,8 +123,7 @@ BrickAtlas::BrickAtlas(int storedSize, int slotCount, int maxBatch)
         VS_CUDA_CHECK(cudaCreateTextureObject(&texture_, &resource, &sampling, nullptr));
         VS_CUDA_CHECK(cudaCreateSurfaceObject(&surface_, &resource));
 
-        staging_ = DeviceBuffer<std::uint16_t>(static_cast<std::size_t>(maxBatch) * s * s * s);
-        stagingSlots_ = DeviceBuffer<int>(static_cast<std::size_t>(maxBatch));
+        batch_ = DeviceBuffer<int>(2 * static_cast<std::size_t>(maxBatch));
     } catch (...) {
         release();
         throw;
@@ -120,30 +139,39 @@ std::size_t BrickAtlas::sizeBytes() const noexcept {
     return slotGrid_.voxelCount() * s * s * s * sizeof(std::uint16_t);
 }
 
-void BrickAtlas::uploadBatchAsync(std::span<const std::uint16_t> bricks, std::span<const int> slots,
-                                  cudaStream_t stream) {
+void BrickAtlas::uploadBatchAsync(const std::uint16_t* pool, std::span<const int> batch, cudaStream_t stream) {
     const auto s = static_cast<std::size_t>(storedSize_);
     const std::size_t perBrick = s * s * s;
-    if (slots.empty()) {
+    if (batch.empty()) {
         return;
     }
-    if (slots.size() > static_cast<std::size_t>(maxBatch_) || bricks.size() != slots.size() * perBrick) {
-        throw std::length_error("BrickAtlas::uploadBatchAsync: batch does not match the slots or is too large");
+    const std::size_t count = batch.size() / 2;
+    if (batch.size() % 2 != 0 || count > static_cast<std::size_t>(maxBatch_)) {
+        throw std::length_error("BrickAtlas::uploadBatchAsync: batch must hold slots and buffers, at most maxBatch");
     }
-    for (const int slot : slots) {
-        if (slot < 0 || slot >= slotCount_) {
-            throw std::out_of_range("BrickAtlas: slot index out of range");
+    for (std::size_t k = 0; k < count; ++k) {
+        if (batch[k] < 0 || batch[k] >= slotCount_ || batch[count + k] < 0) {
+            throw std::out_of_range("BrickAtlas: slot or buffer index out of range");
         }
     }
 
-    VS_CUDA_CHECK(cudaMemcpyAsync(staging_.get(), bricks.data(), bricks.size_bytes(), cudaMemcpyHostToDevice, stream));
-    VS_CUDA_CHECK(
-        cudaMemcpyAsync(stagingSlots_.get(), slots.data(), slots.size_bytes(), cudaMemcpyHostToDevice, stream));
+    // The kernel reads the pinned pool directly, so a batch is one tiny copy plus one launch,
+    // instead of one copy per brick (each cudaMemcpyAsync call costs CPU time on the caller's thread).
+    std::uint16_t* devicePool = nullptr;
+    VS_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&devicePool), const_cast<std::uint16_t*>(pool), 0));
+    VS_CUDA_CHECK(cudaMemcpyAsync(batch_.get(), batch.data(), batch.size_bytes(), cudaMemcpyHostToDevice, stream));
     constexpr unsigned kBlock = 256;
-    const auto blocks = static_cast<unsigned>((bricks.size() + kBlock - 1) / kBlock);
-    scatterBricks<<<blocks, kBlock, 0, stream>>>(staging_.get(), stagingSlots_.get(), static_cast<int>(slots.size()),
-                                                 storedSize_, make_int3(slotGrid_.x, slotGrid_.y, slotGrid_.z),
-                                                 surface_);
+    const int3 grid = make_int3(slotGrid_.x, slotGrid_.y, slotGrid_.z);
+    // Wide loads need every brick to start on a 16-byte boundary (pinned allocations are aligned).
+    if (perBrick % 8 == 0) {
+        const auto blocks = static_cast<unsigned>((count * perBrick / 8 + kBlock - 1) / kBlock);
+        scatterBricks<8><<<blocks, kBlock, 0, stream>>>(devicePool, batch_.get(), static_cast<int>(count), storedSize_,
+                                                        grid, surface_);
+    } else {
+        const auto blocks = static_cast<unsigned>((count * perBrick + kBlock - 1) / kBlock);
+        scatterBricks<1><<<blocks, kBlock, 0, stream>>>(devicePool, batch_.get(), static_cast<int>(count), storedSize_,
+                                                        grid, surface_);
+    }
     VS_CUDA_CHECK(cudaGetLastError());
 }
 

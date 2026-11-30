@@ -31,6 +31,10 @@ public:
     /// recently used brick. Returns nullopt if every resident brick was used in `frame`.
     [[nodiscard]] std::optional<Insertion> insert(int brick, long long frame);
 
+    /// How many bricks insert() could still accept in `frame`: free slots plus resident bricks that
+    /// were not used in `frame`.
+    [[nodiscard]] int availableSlots(long long frame) const;
+
     /// Drops every brick; all slots become free.
     void clear();
 

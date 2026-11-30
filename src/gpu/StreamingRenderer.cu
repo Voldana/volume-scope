@@ -1,12 +1,12 @@
 #include "gpu/StreamingRenderer.h"
 
-#include "core/Parallel.h"
 #include "gpu/CudaCheck.h"
 #include "gpu/RayMath.cuh"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -87,21 +87,29 @@ __global__ void brickedRaymarchKernel(cudaTextureObject_t transfer, KernelParams
                 continue;
             }
 
-            float density = 0.0f;
+            // Voxel coordinate -> atlas texel coordinate: shift by the slot origin, the brick origin and
+            // the apron. Gradient samples stay within half a voxel, i.e. inside this brick's apron.
+            float3 slotOffset = make_float3(0.0f, 0.0f, 0.0f);
             if (entry >= 0) {
                 const int sx = entry % b.slotGrid.x;
                 const int sy = (entry / b.slotGrid.x) % b.slotGrid.y;
                 const int sz = entry / (b.slotGrid.x * b.slotGrid.y);
-                // Texel coordinate inside the slot: shift by the brick origin, then by the apron.
-                density = tex3D<float>(b.atlas, sx * b.storedSize + v.x - bx * b.brickSize + b.apron,
-                                       sy * b.storedSize + v.y - by * b.brickSize + b.apron,
-                                       sz * b.storedSize + v.z - bz * b.brickSize + b.apron);
-            } else {
-                density =
-                    tex3D<float>(b.preview, v.x * b.previewScale.x, v.y * b.previewScale.y, v.z * b.previewScale.z);
+                slotOffset = make_float3(sx * b.storedSize - bx * b.brickSize + b.apron,
+                                         sy * b.storedSize - by * b.brickSize + b.apron,
+                                         sz * b.storedSize - bz * b.brickSize + b.apron);
             }
+            const auto sample = [&](float3 q) {
+                if (entry >= 0) {
+                    return tex3D<float>(b.atlas, q.x + slotOffset.x, q.y + slotOffset.y, q.z + slotOffset.z);
+                }
+                return tex3D<float>(b.preview, q.x * b.previewScale.x, q.y * b.previewScale.y, q.z * b.previewScale.z);
+            };
 
-            if (!composite(classify(transfer, density), p, color, alpha)) {
+            float4 rgba = classify(transfer, sample(v));
+            if (p.shading && rgba.w > 0.0f) {
+                rgba = shade(rgba, gradientAt(v, sample), dir, p);
+            }
+            if (!composite(rgba, p, color, alpha)) {
                 break;
             }
             ++step;
@@ -135,8 +143,9 @@ StreamingRenderer::StreamingRenderer(std::shared_ptr<const VolumeSource> source,
       atlas_(layout_.storedSize(), cache_.slotCount(), std::max(config.maxUploadsPerFrame, 1)),
       pageTable_(static_cast<std::size_t>(layout_.count())), pageTableHost_(static_cast<std::size_t>(layout_.count())),
       used_(static_cast<std::size_t>(layout_.count())), usedHost_(static_cast<std::size_t>(layout_.count())),
-      staging_(static_cast<std::size_t>(std::max(config.maxUploadsPerFrame, 1)) * layout_.storedVoxels()),
-      stagingSlots_(static_cast<std::size_t>(std::max(config.maxUploadsPerFrame, 1))) {
+      // Twice the per-frame upload budget: readers can fill one batch while the previous one uploads.
+      brickPool_(static_cast<std::size_t>(2 * std::max(config.maxUploadsPerFrame, 1)) * layout_.storedVoxels()),
+      stagingSlots_(2 * static_cast<std::size_t>(std::max(config.maxUploadsPerFrame, 1))) {
     if (config_.maxUploadsPerFrame < 1) {
         throw std::invalid_argument("StreamingConfig::maxUploadsPerFrame must be at least 1");
     }
@@ -158,6 +167,24 @@ StreamingRenderer::StreamingRenderer(std::shared_ptr<const VolumeSource> source,
     stats_.cacheBytes = atlas_.sizeBytes();
     stats_.sourceBytes = source_->storedBytes();
     setTransferFunction(transfer);
+    loader_ = std::make_unique<BrickLoader>(source_, layout_, brickPool_.span(), config_.loaderThreads);
+}
+
+StreamingRenderer::~StreamingRenderer() {
+    loader_.reset();                            // Stop the readers first.
+    cudaStreamSynchronize(uploadStream_.get()); // Copies may still read the pinned pool. Errors ignored.
+}
+
+void StreamingRenderer::waitForLoads() {
+    loader_->waitIdle();
+}
+
+bool StreamingRenderer::settled() const {
+    if (converged()) {
+        return true;
+    }
+    return frame_ > 1 && stats_.saturated && stats_.bricksUploaded == 0 && loader_->queuedCount() == 0 &&
+           loader_->loadingCount() == 0 && loader_->loadedCount() == 0;
 }
 
 void StreamingRenderer::resize(int width, int height) {
@@ -186,6 +213,12 @@ void StreamingRenderer::finishPendingUpload() {
         stats_.uploadMs = uploadStop_.elapsedSince(uploadStart_);
         uploadPending_ = false;
     }
+    if (loader_) {
+        for (const int buffer : buffersInFlight_) {
+            loader_->release(buffer); // Its copy has finished: the readers may reuse it.
+        }
+    }
+    buffersInFlight_.clear();
 }
 
 void StreamingRenderer::setTransferFunction(const TransferFunction& transfer) {
@@ -213,11 +246,17 @@ void StreamingRenderer::setTransferFunction(const TransferFunction& transfer) {
 
 float StreamingRenderer::render(cudaTextureObject_t transfer, const RenderParams& params,
                                 std::span<std::uint32_t> pixels) {
-    if (image_.size() == 0) {
-        throw std::logic_error("StreamingRenderer::resize must be called before render");
-    }
     if (pixels.size() != image_.size()) {
         throw std::length_error("Pixel buffer size does not match the render target");
+    }
+    const float ms = render(transfer, params);
+    image_.download(pixels);
+    return ms;
+}
+
+float StreamingRenderer::render(cudaTextureObject_t transfer, const RenderParams& params) {
+    if (image_.size() == 0) {
+        throw std::logic_error("StreamingRenderer::resize must be called before render");
     }
 
     cudaStream_t stream = renderStream_.get();
@@ -240,18 +279,19 @@ float StreamingRenderer::render(cudaTextureObject_t transfer, const RenderParams
     VS_CUDA_CHECK(cudaGetLastError());
     renderStop_.record(stream);
 
-    VS_CUDA_CHECK(cudaMemcpyAsync(pixels.data(), image_.get(), image_.sizeBytes(), cudaMemcpyDeviceToHost, stream));
+    // Only the small "bricks touched" list comes back to the host; the image stays on the GPU.
     VS_CUDA_CHECK(cudaMemcpyAsync(usedHost_.get(), used_.get(), used_.sizeBytes(), cudaMemcpyDeviceToHost, stream));
     renderStream_.synchronize();
     stats_.renderMs = renderStop_.elapsedSince(renderStart_);
 
     ++frame_;
-    streamMissingBricks(params.eye, params);
+    streamMissingBricks(params);
     return stats_.renderMs;
 }
 
-void StreamingRenderer::streamMissingBricks(Vec3 eye, const RenderParams& params) {
-    finishPendingUpload(); // Staging memory and the pinned page table are reused below.
+void StreamingRenderer::streamMissingBricks(const RenderParams& params) {
+    const auto start = std::chrono::steady_clock::now();
+    finishPendingUpload(); // Returns finished buffers to the readers; the pinned page table is reused below.
 
     // Feedback: refresh the LRU order of resident bricks, collect the missing ones.
     std::vector<int> missing;
@@ -268,7 +308,6 @@ void StreamingRenderer::streamMissingBricks(Vec3 eye, const RenderParams& params
     }
     stats_.bricksMissing = static_cast<int>(missing.size());
     stats_.bricksUploaded = 0;
-    stats_.saturated = false;
 
     // Nearest bricks first: they are the most likely to be visible and cover the most pixels.
     const Dims dims = layout_.volume();
@@ -280,65 +319,61 @@ void StreamingRenderer::streamMissingBricks(Vec3 eye, const RenderParams& params
             params.boxMin.x + (static_cast<float>(b.x) + 0.5f) * size * extent.x / static_cast<float>(dims.x),
             params.boxMin.y + (static_cast<float>(b.y) + 0.5f) * size * extent.y / static_cast<float>(dims.y),
             params.boxMin.z + (static_cast<float>(b.z) + 0.5f) * size * extent.z / static_cast<float>(dims.z)};
-        const Vec3 d = centre - eye;
+        const Vec3 d = centre - params.eye;
         return dot(d, d);
     };
     std::sort(missing.begin(), missing.end(), [&](int a, int b) { return distance2(a) < distance2(b); });
 
-    // Assign slots (evicting least recently used bricks) and update the host page table.
-    struct Upload {
-        int brick;
-        int slot;
-    };
-    std::vector<Upload> batch;
+    // Queue only what the cache can take: if the view needs more bricks than fit, reading the rest would
+    // only produce bricks that are thrown away and read again every frame. The new queue replaces last
+    // frame's, so requests made stale by camera movement are dropped instead of read.
+    const auto available = static_cast<std::size_t>(cache_.availableSlots(frame_));
+    stats_.saturated = missing.size() > available;
+    loader_->request(std::span<const int>(missing).first(std::min(missing.size(), available)));
+
+    // Upload what the readers have finished, assigning slots (evicting least recently used bricks).
+    std::vector<int> slots;
+    std::vector<int> buffers;
     int* pageTable = pageTableHost_.get();
-    for (const int brick : missing) {
-        if (static_cast<int>(batch.size()) >= config_.maxUploadsPerFrame) {
-            break;
-        }
-        const auto insertion = cache_.insert(brick, frame_);
+    for (const BrickLoader::Loaded& item : loader_->takeLoaded(config_.maxUploadsPerFrame)) {
+        const bool needed = empty_[static_cast<std::size_t>(item.brick)] == 0 && !cache_.slotOf(item.brick);
+        const auto insertion = needed ? cache_.insert(item.brick, frame_) : std::nullopt;
         if (!insertion) {
-            stats_.saturated = true; // Every slot holds a brick this frame needs.
-            break;
+            stats_.saturated = stats_.saturated || needed; // Every slot holds a brick this frame needs.
+            loader_->release(item.buffer);
+            continue;
         }
         if (insertion->evicted) {
             const int evicted = *insertion->evicted;
             pageTable[evicted] = empty_[static_cast<std::size_t>(evicted)] != 0 ? kEmpty : kMissing;
         }
-        pageTable[brick] = insertion->slot;
-        batch.push_back({brick, insertion->slot});
+        pageTable[item.brick] = insertion->slot;
+        slots.push_back(insertion->slot);
+        buffers.push_back(item.buffer);
+        buffersInFlight_.push_back(item.buffer);
     }
     stats_.bricksResident = cache_.residentCount();
-    if (batch.empty()) {
-        return;
+    stats_.bricksQueued = loader_->queuedCount();
+    stats_.bricksLoading = loader_->loadingCount();
+
+    if (!slots.empty()) {
+        // Copy asynchronously; the page table goes last on the same stream, so it never points at a
+        // slot whose data has not arrived. The next frame waits on uploadStop_.
+        cudaStream_t stream = uploadStream_.get();
+        uploadStart_.record(stream);
+        // Pinned batch description: the slots, then the pool buffer of each brick.
+        std::copy(slots.begin(), slots.end(), stagingSlots_.get());
+        std::copy(buffers.begin(), buffers.end(), stagingSlots_.get() + slots.size());
+        atlas_.uploadBatchAsync(brickPool_.get(), stagingSlots_.span().first(2 * slots.size()), stream);
+        VS_CUDA_CHECK(
+            cudaMemcpyAsync(pageTable_.get(), pageTable, pageTable_.sizeBytes(), cudaMemcpyHostToDevice, stream));
+        uploadStop_.record(stream);
+        uploadPending_ = true;
+
+        stats_.bricksUploaded = static_cast<int>(slots.size());
+        stats_.bytesUploaded += slots.size() * layout_.storedVoxels() * sizeof(std::uint16_t);
     }
-
-    // Read and convert the bricks on all CPU threads, straight into pinned staging memory.
-    const auto start = std::chrono::steady_clock::now();
-    const std::size_t voxels = layout_.storedVoxels();
-    parallelFor(static_cast<int>(batch.size()), [&](int begin, int end) {
-        for (int k = begin; k < end; ++k) {
-            extractBrick(*source_, layout_, batch[static_cast<std::size_t>(k)].brick,
-                         staging_.span().subspan(static_cast<std::size_t>(k) * voxels, voxels));
-        }
-    });
-    stats_.prepareMs = static_cast<float>(millisecondsSince(start));
-
-    // Copy asynchronously (one bulk copy plus a scatter kernel). The page table goes last on the same
-    // stream, so it never points at a slot whose data has not arrived. The next frame waits on uploadStop_.
-    for (std::size_t k = 0; k < batch.size(); ++k) {
-        stagingSlots_.get()[k] = batch[k].slot;
-    }
-    cudaStream_t stream = uploadStream_.get();
-    uploadStart_.record(stream);
-    atlas_.uploadBatchAsync(staging_.span().first(batch.size() * voxels), stagingSlots_.span().first(batch.size()),
-                            stream);
-    VS_CUDA_CHECK(cudaMemcpyAsync(pageTable_.get(), pageTable, pageTable_.sizeBytes(), cudaMemcpyHostToDevice, stream));
-    uploadStop_.record(stream);
-    uploadPending_ = true;
-
-    stats_.bricksUploaded = static_cast<int>(batch.size());
-    stats_.bytesUploaded += batch.size() * voxels * sizeof(std::uint16_t);
+    stats_.hostMs = static_cast<float>(millisecondsSince(start));
 }
 
 } // namespace vs::gpu

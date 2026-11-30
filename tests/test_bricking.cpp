@@ -1,4 +1,5 @@
 #include "core/BrickCache.h"
+#include "core/BrickLoader.h"
 #include "core/Bricking.h"
 #include "core/MappedFile.h"
 #include "core/Procedural.h"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -218,4 +220,97 @@ TEST(BrickCache, RejectsDuplicateInsertAndClearFreesAll) {
     cache.clear();
     EXPECT_EQ(cache.residentCount(), 0);
     EXPECT_FALSE(cache.slotOf(4));
+}
+
+TEST(BrickCache, CountsSlotsThatCanStillBeFilledThisFrame) {
+    vs::BrickCache cache(3);
+    EXPECT_EQ(cache.availableSlots(1), 3);
+    ASSERT_TRUE(cache.insert(1, 1));
+    ASSERT_TRUE(cache.insert(2, 1));
+    EXPECT_EQ(cache.availableSlots(1), 1); // Bricks 1 and 2 are in use this frame.
+    cache.touch(1, 2);
+    EXPECT_EQ(cache.availableSlots(2), 2); // Brick 2 was not used in frame 2: it may be evicted.
+}
+
+// ---------------------------------------------------------------------------
+// Background brick loader
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct LoaderFixture {
+    explicit LoaderFixture(int buffers) {
+        volume = vs::makeTestVolume({40, 24, 16});
+        source = std::make_shared<vs::MemoryVolumeSource>(volume);
+        layout = vs::BrickLayout(volume.dims(), 8);
+        pool.resize(static_cast<std::size_t>(buffers) * layout.storedVoxels());
+    }
+    vs::Volume volume;
+    std::shared_ptr<vs::MemoryVolumeSource> source;
+    vs::BrickLayout layout;
+    std::vector<std::uint16_t> pool;
+};
+
+} // namespace
+
+TEST(BrickLoader, LoadsRequestedBricksOnWorkerThreads) {
+    LoaderFixture f(8);
+    vs::BrickLoader loader(f.source, f.layout, f.pool, 3);
+    EXPECT_EQ(loader.threadCount(), 3);
+    const std::vector<int> wanted = {0, 5, 7, 11};
+    loader.request(wanted);
+    loader.waitIdle();
+
+    auto loaded = loader.takeLoaded(100);
+    ASSERT_EQ(loaded.size(), wanted.size());
+    std::vector<std::uint16_t> expected(f.layout.storedVoxels());
+    for (const auto& item : loaded) {
+        vs::extractBrick(*f.source, f.layout, item.brick, expected);
+        const auto got = loader.buffer(item.buffer);
+        EXPECT_TRUE(std::equal(got.begin(), got.end(), expected.begin())) << "brick " << item.brick;
+        loader.release(item.buffer);
+    }
+    std::vector<int> bricks;
+    for (const auto& item : loaded) {
+        bricks.push_back(item.brick);
+    }
+    std::sort(bricks.begin(), bricks.end());
+    EXPECT_EQ(bricks, wanted);
+}
+
+TEST(BrickLoader, NewRequestsReplaceStaleOnes) {
+    // One worker and one buffer make the order deterministic: brick 1 fills the only buffer,
+    // so bricks 2 and 3 are still queued when the camera "moves" and asks for brick 4 instead.
+    LoaderFixture f(1);
+    vs::BrickLoader loader(f.source, f.layout, f.pool, 1);
+    const int first[] = {1, 2, 3};
+    loader.request(first);
+    loader.waitIdle();
+    EXPECT_EQ(loader.loadedCount(), 1);
+    EXPECT_EQ(loader.queuedCount(), 2);
+
+    const int second[] = {4};
+    loader.request(second);
+    EXPECT_EQ(loader.queuedCount(), 1);
+
+    const auto a = loader.takeLoaded(10);
+    ASSERT_EQ(a.size(), 1u);
+    EXPECT_EQ(a[0].brick, 1);
+    loader.release(a[0].buffer);
+    loader.waitIdle();
+    const auto b = loader.takeLoaded(10);
+    ASSERT_EQ(b.size(), 1u);
+    EXPECT_EQ(b[0].brick, 4); // 2 and 3 were never read.
+}
+
+TEST(BrickLoader, DoesNotQueueBricksThatAreAlreadyLoaded) {
+    LoaderFixture f(4);
+    vs::BrickLoader loader(f.source, f.layout, f.pool, 2);
+    const int bricks[] = {3};
+    loader.request(bricks);
+    loader.waitIdle();
+    loader.request(bricks); // Loaded but not taken yet.
+    EXPECT_EQ(loader.queuedCount(), 0);
+    EXPECT_EQ(loader.takeLoaded(10).size(), 1u);
+    EXPECT_THROW(loader.request(std::vector<int>{f.layout.count()}), std::out_of_range);
 }
