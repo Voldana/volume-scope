@@ -138,13 +138,15 @@ int runStreaming(const Options& options) {
 
     // 1. First view: preview only, then stream until every visible brick is resident.
     double uploadGpuMs = 0.0;
-    double prepareMs = 0.0;
+    double hostMsMax = 0.0; // Render-thread time spent on streaming in one frame (reads run elsewhere).
+    double hostMsSum = 0.0;
     int previousUploads = 0;
     const auto accumulate = [&] {
         if (previousUploads > 0) {
             uploadGpuMs += static_cast<double>(s.uploadMs); // uploadMs reports the previous batch.
         }
-        prepareMs += static_cast<double>(s.prepareMs) * (s.bricksUploaded > 0 ? 1.0 : 0.0);
+        hostMsMax = std::max(hostMsMax, static_cast<double>(s.hostMs));
+        hostMsSum += static_cast<double>(s.hostMs);
         previousUploads = s.bricksUploaded;
     };
 
@@ -152,7 +154,8 @@ int runStreaming(const Options& options) {
     const float previewMs = streamer.render(transferTexture.handle(), paramsFor(camera), pixels);
     accumulate();
     int frames = 1;
-    while (!streamer.converged() && !s.saturated && frames < 1000) {
+    // Frames keep rendering while background threads read bricks, as in the viewer.
+    while (!streamer.settled() && frames < 100000) {
         (void)streamer.render(transferTexture.handle(), paramsFor(camera), pixels);
         accumulate();
         ++frames;
@@ -161,11 +164,18 @@ int runStreaming(const Options& options) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     const double firstViewMb = static_cast<double>(s.bytesUploaded) / kMb;
 
-    std::vector<double> steady;
-    for (int i = 0; i < 10; ++i) {
-        steady.push_back(static_cast<double>(streamer.render(transferTexture.handle(), paramsFor(camera), pixels)));
-    }
-    std::sort(steady.begin(), steady.end());
+    const auto medianRenderMs = [&](bool shading) {
+        std::vector<double> times;
+        for (int i = 0; i < 10; ++i) {
+            vs::gpu::RenderParams params = paramsFor(camera);
+            params.shading = shading;
+            times.push_back(static_cast<double>(streamer.render(transferTexture.handle(), params, pixels)));
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    };
+    const double unshadedMs = medianRenderMs(false);
+    const double shadedMs = medianRenderMs(true);
 
     std::printf("| First view (%d x %d) | Value |\n|---|---|\n", kWidth, kHeight);
     std::printf("| Frame 1, drawn from the preview | %.2f ms |\n", static_cast<double>(previewMs));
@@ -174,10 +184,12 @@ int runStreaming(const Options& options) {
     std::printf("| Wall time until streaming settles | %.0f ms |\n", convergeMs);
     std::printf("| Bricks streamed | %.0f MB (%.0f%% of the file as 16-bit) |\n", firstViewMb,
                 100.0 * firstViewMb / (static_cast<double>(dims.voxelCount()) * 2.0 / kMb));
-    std::printf("| CPU brick reads (all threads) | %.0f ms total |\n", prepareMs);
+    std::printf("| Render-thread streaming work per frame, average / max | %.2f / %.2f ms |\n", hostMsSum / frames,
+                hostMsMax);
     std::printf("| GPU copy throughput (pinned, async) | %.1f GB/s |\n",
                 uploadGpuMs > 0.0 ? firstViewMb / 1024.0 / (uploadGpuMs / 1000.0) : 0.0);
-    std::printf("| Ray march at full resolution (median of 10) | %.2f ms |\n\n", steady[steady.size() / 2]);
+    std::printf("| Ray march, settled (median of 10): no shading / gradient shading | %.2f / %.2f ms |\n\n", unshadedMs,
+                shadedMs);
 
     // 2. Orbit once around the volume: the cache must evict and re-stream as the view changes.
     const std::uint64_t before = s.bytesUploaded;

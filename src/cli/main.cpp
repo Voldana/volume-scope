@@ -5,7 +5,7 @@
 //   volumescope_cli filter <volume.raw> <out_dir> (--gaussian SIGMA | --median | --sobel) [--cpu]
 //                          [--type uint8|uint16|float32]
 //   volumescope_cli render <volume.raw> <out.png> [--preset N] [--width W] [--height H] [--yaw DEG]
-//                          [--pitch DEG] [--distance D] [--density D] [--stream] [--cache-mb MB]
+//                          [--pitch DEG] [--distance D] [--density D] [--stream] [--cache-mb MB] [--no-shading]
 //
 // info and slice only read the voxels they need (memory-mapped) and never touch the GPU.
 
@@ -48,6 +48,7 @@ constexpr const char* kUsage =
     "                         [--type uint8|uint16|float32]\n"
     "  volumescope_cli render <volume.raw> <out.png> [--preset N] [--width W] [--height H] [--yaw DEG]\n"
     "                         [--pitch DEG] [--distance D] [--density D] [--stream] [--cache-mb MB]\n"
+    "                         [--no-shading]\n"
     "Volumes use the Open SciVis naming convention, e.g. bonsai_256x256x256_uint8.raw.\n";
 
 constexpr double kMb = 1024.0 * 1024.0;
@@ -265,6 +266,7 @@ int commandRender(const Args& args) {
     vs::gpu::fitVolume(params, info.dims, {});
     params.densityScale = args.getFloat("--density", 50.0f);
     params.brightness = 1.2f;
+    params.shading = !args.has("--no-shading");
 
     const vs::TransferFunction transfer = vs::TransferFunction::preset(preset);
     const vs::gpu::TransferTexture transferTexture(transfer);
@@ -279,8 +281,9 @@ int commandRender(const Args& args) {
         int frames = 0;
         do {
             (void)streamer.render(transferTexture.handle(), params, pixels);
+            streamer.waitForLoads(); // Headless: no reason to render frames while bricks are being read.
             ++frames;
-        } while (!streamer.converged() && !streamer.stats().saturated && frames < 1000);
+        } while (!streamer.settled() && frames < 1000);
         const auto& s = streamer.stats();
         std::printf("Streamed %.0f MB in %d frames (%.2f s): %s\n", static_cast<double>(s.bytesUploaded) / kMb, frames,
                     secondsSince(start),
@@ -315,7 +318,7 @@ int run(int argc, char** argv) {
     }
     if (command == "render") {
         return commandRender(parseArgs(
-            argc, argv, 2, {"--stream"},
+            argc, argv, 2, {"--stream", "--no-shading"},
             {"--preset", "--width", "--height", "--yaw", "--pitch", "--distance", "--density", "--cache-mb"}));
     }
     throw std::invalid_argument("Unknown command '" + command + "'");

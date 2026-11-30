@@ -12,6 +12,8 @@
 #include "gpu/VolumeTexture.h"
 
 #include <GLFW/glfw3.h>
+// After GLFW, which provides the OpenGL declarations it needs.
+#include <cuda_gl_interop.h>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
@@ -43,7 +45,8 @@ struct Settings {
     float renderScale = 1.0f;
     float sigma = 1.5f;
     int preset = 1;
-    int filter = 0;      ///< 0 Gaussian, 1 median, 2 Sobel.
+    int filter = 0; ///< 0 Gaussian, 1 median, 2 Sobel.
+    bool shading = true;
     int sliceAxis = 2;   ///< 0 sagittal (x), 1 coronal (y), 2 axial (z).
     int sliceIndex = -1; ///< -1: middle of the volume.
     float sliceLow = 0.0f;
@@ -60,9 +63,8 @@ struct SliceKey {
     friend bool operator==(const SliceKey&, const SliceKey&) = default;
 };
 
-/// OpenGL texture that shows the CUDA render. Uses only GL 1.1 entry points,
-/// so no extension loader is needed.
-// TODO(stage 1): replace the host round trip with CUDA-OpenGL interop (cudaGraphicsGLRegisterImage).
+/// OpenGL texture filled from host memory (slices, and the fallback display path).
+/// Uses only GL 1.1 entry points, so no extension loader is needed.
 class DisplayTexture {
 public:
     DisplayTexture() { glGenTextures(1, &id_); }
@@ -93,6 +95,70 @@ private:
     int height_ = 0;
 };
 
+/// OpenGL texture that CUDA writes into directly (CUDA-OpenGL interop): the rendered image goes
+/// from the ray marcher's device buffer to the texture with a device-to-device copy, instead of
+/// GPU -> host -> GPU every frame.
+class InteropTexture {
+public:
+    InteropTexture() { glGenTextures(1, &id_); }
+    ~InteropTexture() {
+        unregister();
+        glDeleteTextures(1, &id_);
+    }
+    InteropTexture(const InteropTexture&) = delete;
+    InteropTexture& operator=(const InteropTexture&) = delete;
+
+    /// (Re)allocates the texture and registers it with CUDA. Returns false if CUDA cannot access it,
+    /// for example when OpenGL runs on a different GPU than CUDA.
+    [[nodiscard]] bool resize(int width, int height) {
+        if (width == width_ && height == height_) {
+            return resource_ != nullptr;
+        }
+        unregister();
+        glBindTexture(GL_TEXTURE_2D, id_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        width_ = width;
+        height_ = height;
+        if (cudaGraphicsGLRegisterImage(&resource_, id_, GL_TEXTURE_2D, cudaGraphicsRegisterFlagsWriteDiscard) !=
+            cudaSuccess) {
+            (void)cudaGetLastError(); // Clear the error: the caller falls back to the host path.
+            resource_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    /// Copies a width x height RGBA8 device image into the texture (device to device).
+    void copyFrom(const std::uint32_t* deviceImage) {
+        VS_CUDA_CHECK(cudaGraphicsMapResources(1, &resource_, nullptr));
+        cudaArray_t array = nullptr;
+        VS_CUDA_CHECK(cudaGraphicsSubResourceGetMappedArray(&array, resource_, 0, 0));
+        const std::size_t rowBytes = static_cast<std::size_t>(width_) * sizeof(std::uint32_t);
+        VS_CUDA_CHECK(cudaMemcpy2DToArray(array, 0, 0, deviceImage, rowBytes, rowBytes,
+                                          static_cast<std::size_t>(height_), cudaMemcpyDeviceToDevice));
+        VS_CUDA_CHECK(cudaGraphicsUnmapResources(1, &resource_, nullptr));
+    }
+
+    [[nodiscard]] GLuint id() const noexcept { return id_; }
+
+private:
+    void unregister() noexcept {
+        if (resource_ != nullptr) {
+            cudaGraphicsUnregisterResource(resource_);
+            resource_ = nullptr;
+        }
+    }
+
+    GLuint id_ = 0;
+    cudaGraphicsResource_t resource_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+};
+
 vs::gpu::RenderParams makeRenderParams(const vs::OrbitCamera& camera, vs::Dims dims, vs::Spacing spacing, int width,
                                        int height, const Settings& settings) {
     vs::gpu::RenderParams params;
@@ -102,6 +168,7 @@ vs::gpu::RenderParams makeRenderParams(const vs::OrbitCamera& camera, vs::Dims d
     vs::gpu::fitVolume(params, dims, spacing, settings.samplesPerVoxel);
     params.densityScale = settings.densityScale;
     params.brightness = settings.brightness;
+    params.shading = settings.shading;
     return params;
 }
 
@@ -109,17 +176,22 @@ struct Options {
     std::string volumePath;     ///< Empty: use the procedural test volume.
     std::string screenshotPath; ///< Non-empty: save one frame as PNG and exit.
     int screenshotFrame = 10;   ///< Frames to render first, so the UI layout settles.
+    int benchmarkFrames = 0;    ///< > 0: render this many frames with vsync off, print timings, exit.
     int preset = 1;
     float blurSigma = 0.0f; ///< > 0: apply the GPU Gaussian at startup.
     float density = 50.0f;
     bool stream = false; ///< Out-of-core: stream bricks into a GPU cache instead of loading the volume.
     std::size_t cacheMb = 256;
+    bool shading = true;
+    bool interop = true; ///< Display through CUDA-OpenGL interop (--no-interop: copy through the host).
 };
 
 constexpr const char* kUsage =
     "Usage: volumescope [volume_WxHxD_type.raw] [--preset N] [--density D] [--blur SIGMA]\n"
-    "                   [--stream] [--cache-mb MB] [--screenshot out.png]\n"
-    "  --stream     out-of-core rendering: bricks stream into a GPU cache of --cache-mb (default 256)\n";
+    "                   [--stream] [--cache-mb MB] [--no-shading] [--no-interop] [--screenshot out.png]\n"
+    "  --stream     out-of-core rendering: bricks stream into a GPU cache of --cache-mb (default 256)\n"
+    "  --no-interop copy each frame through host memory instead of CUDA-OpenGL interop (for comparison)\n"
+    "  --frames N   render N frames with vsync off, print average frame and display times, exit\n";
 
 /// Upper bound on frames rendered before a --screenshot is taken while bricks stream in.
 constexpr int kMaxScreenshotFrames = 600;
@@ -142,6 +214,12 @@ Options parseOptions(int argc, char** argv) {
             options.density = std::stof(next());
         } else if (arg == "--blur") {
             options.blurSigma = std::stof(next());
+        } else if (arg == "--frames") {
+            options.benchmarkFrames = std::stoi(next());
+        } else if (arg == "--no-interop") {
+            options.interop = false;
+        } else if (arg == "--no-shading") {
+            options.shading = false;
         } else if (arg == "--stream") {
             options.stream = true;
         } else if (arg == "--cache-mb") {
@@ -270,11 +348,12 @@ int run(int argc, char** argv) {
     const WindowHandle windowHandle(glfwCreateWindow(1600, 900, "VolumeScope", nullptr, nullptr));
     GLFWwindow* window = windowHandle.get();
     glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
+    glfwSwapInterval(options.benchmarkFrames > 0 ? 0 : 1); // Vsync would hide the real frame time.
 
     ImGuiSession imgui(window);
 
     Settings settings;
+    settings.shading = options.shading;
     settings.preset = options.preset;
     settings.densityScale = options.density;
     std::string status = "Ready";
@@ -304,7 +383,14 @@ int run(int argc, char** argv) {
     const vs::Dims dims = streamSource ? streamSource->dims() : current.dims();
     const vs::Spacing spacing = streamSource ? streamSource->spacing() : current.spacing();
 
-    DisplayTexture display;
+    DisplayTexture display; // Fallback path: GPU -> host -> OpenGL.
+    InteropTexture interopTexture;
+    bool useInterop = options.interop;
+    double presentMs = 0.0;    ///< Smoothed time to get the rendered image into the display texture.
+    double presentTotal = 0.0; ///< Accumulated after the warm-up frames.
+    int presentFrames = 0;
+    constexpr int kWarmupFrames = 10; ///< Excluded from --frames timings (registration, first uploads).
+    std::chrono::steady_clock::time_point timingStart;
     DisplayTexture sliceTexture;
     SliceKey sliceKey;
     int sliceWidth = 1;
@@ -338,18 +424,46 @@ int run(int argc, char** argv) {
         if (framebufferWidth > 0 && framebufferHeight > 0) {
             renderWidth = std::max(1, static_cast<int>(static_cast<float>(framebufferWidth) * settings.renderScale));
             renderHeight = std::max(1, static_cast<int>(static_cast<float>(framebufferHeight) * settings.renderScale));
-            pixels.resize(static_cast<std::size_t>(renderWidth) * static_cast<std::size_t>(renderHeight));
             const vs::gpu::RenderParams params =
                 makeRenderParams(camera, dims, spacing, renderWidth, renderHeight, settings);
+            const std::uint32_t* deviceImage = nullptr;
             if (streamer) {
                 streamer->resize(renderWidth, renderHeight);
-                renderMs = streamer->render(transferTexture.handle(), params, pixels);
+                renderMs = streamer->render(transferTexture.handle(), params);
+                deviceImage = streamer->deviceImage();
             } else {
                 raymarcher.resize(renderWidth, renderHeight);
-                renderMs = raymarcher.render(volumeTexture.handle(), transferTexture.handle(), params, pixels);
+                renderMs = raymarcher.render(volumeTexture.handle(), transferTexture.handle(), params);
+                deviceImage = raymarcher.deviceImage();
             }
-            display.upload(renderWidth, renderHeight, pixels);
-            ImGui::GetBackgroundDrawList()->AddImage(static_cast<ImTextureID>(display.id()), ImVec2(0.0f, 0.0f),
+
+            // Present: device-to-device into the GL texture, or the host round trip as a fallback.
+            const auto presentStart = std::chrono::steady_clock::now();
+            if (useInterop && !interopTexture.resize(renderWidth, renderHeight)) {
+                std::fprintf(stderr, "CUDA-OpenGL interop unavailable, copying frames through the host\n");
+                useInterop = false;
+            }
+            if (useInterop) {
+                interopTexture.copyFrom(deviceImage);
+            } else {
+                pixels.resize(static_cast<std::size_t>(renderWidth) * static_cast<std::size_t>(renderHeight));
+                VS_CUDA_CHECK(cudaMemcpy(pixels.data(), deviceImage, pixels.size() * sizeof(std::uint32_t),
+                                         cudaMemcpyDeviceToHost));
+                display.upload(renderWidth, renderHeight, pixels);
+            }
+            const double elapsed =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - presentStart).count();
+            presentMs = frame == 0 ? elapsed : 0.95 * presentMs + 0.05 * elapsed;
+            if (frame == kWarmupFrames) {
+                timingStart = std::chrono::steady_clock::now();
+            }
+            if (frame >= kWarmupFrames) {
+                presentTotal += elapsed;
+                ++presentFrames;
+            }
+
+            const GLuint shown = useInterop ? interopTexture.id() : display.id();
+            ImGui::GetBackgroundDrawList()->AddImage(static_cast<ImTextureID>(shown), ImVec2(0.0f, 0.0f),
                                                      io.DisplaySize);
         }
 
@@ -369,12 +483,20 @@ int run(int argc, char** argv) {
         }
         ImGui::Text("Ray march: %.2f ms at %d x %d  |  %.0f FPS", static_cast<double>(renderMs), renderWidth,
                     renderHeight, static_cast<double>(io.Framerate));
+        const char* displayPath = useInterop ? "CUDA-OpenGL interop" : "copy through host";
+        if (options.benchmarkFrames > 0) {
+            ImGui::Text("Display: %s, %.3f ms per frame", displayPath, presentMs);
+        } else {
+            // With vsync on, the display step also waits for the monitor, so its time would mislead.
+            ImGui::Text("Display: %s", displayPath);
+        }
 
         ImGui::SeparatorText("Rendering");
         ImGui::SliderFloat("Density", &settings.densityScale, 1.0f, 400.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Brightness", &settings.brightness, 0.2f, 4.0f);
         ImGui::SliderFloat("Samples / voxel", &settings.samplesPerVoxel, 0.25f, 4.0f);
         ImGui::SliderFloat("Render scale", &settings.renderScale, 0.25f, 1.0f);
+        ImGui::Checkbox("Gradient shading", &settings.shading);
         const auto presets = vs::TransferFunction::presetNames();
         if (ImGui::Combo("Transfer function", &settings.preset, presets.data(), static_cast<int>(presets.size()))) {
             const vs::TransferFunction transfer = vs::TransferFunction::preset(settings.preset);
@@ -396,8 +518,9 @@ int run(int argc, char** argv) {
                 ImGui::Text("Visible bricks still streaming: %d%s", s.bricksMissing,
                             s.saturated ? "  (cache full, rest uses preview)" : "");
             }
-            ImGui::Text("Last batch: %d bricks | read %.1f ms (CPU) | copy %.2f ms (GPU)", s.bricksUploaded,
-                        static_cast<double>(s.prepareMs), static_cast<double>(s.uploadMs));
+            ImGui::Text("Last batch: %d bricks | render thread %.2f ms | GPU copy %.2f ms", s.bricksUploaded,
+                        static_cast<double>(s.hostMs), static_cast<double>(s.uploadMs));
+            ImGui::Text("Background readers: %d queued, %d reading", s.bricksQueued, s.bricksLoading);
             ImGui::Text("Streamed so far: %.0f MB | index built in %.0f ms", static_cast<double>(s.bytesUploaded) / kMb,
                         static_cast<double>(s.indexBuildMs));
         } else {
@@ -496,9 +619,13 @@ int run(int argc, char** argv) {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        if (!options.screenshotPath.empty() && ++frame >= options.screenshotFrame) {
+        ++frame;
+        if (options.benchmarkFrames > 0 && frame >= kWarmupFrames + options.benchmarkFrames) {
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
+        if (!options.screenshotPath.empty() && frame >= options.screenshotFrame) {
             // When streaming, wait until the view is at full resolution (or the cache is full).
-            const bool settled = !streamer || streamer->converged() || streamer->stats().saturated;
+            const bool settled = !streamer || streamer->settled();
             if (settled || frame >= kMaxScreenshotFrames) {
                 saveScreenshot(options.screenshotPath, framebufferWidth, framebufferHeight);
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -507,6 +634,13 @@ int run(int argc, char** argv) {
         glfwSwapBuffers(window);
     }
 
+    if (options.benchmarkFrames > 0 && presentFrames > 0) {
+        const double totalMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - timingStart).count();
+        std::printf("%d x %d, %s: %.2f ms per frame (%.0f FPS), display step %.3f ms per frame\n", renderWidth,
+                    renderHeight, useInterop ? "CUDA-OpenGL interop" : "copy through host", totalMs / presentFrames,
+                    1000.0 * presentFrames / totalMs, presentTotal / presentFrames);
+    }
     return 0;
 }
 
